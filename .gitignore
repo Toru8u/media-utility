@@ -1,0 +1,8 @@
+.DS_Store
+*.log
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+macos-app/.build/
+FotoBackup.app/
