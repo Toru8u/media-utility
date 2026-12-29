@@ -154,8 +154,8 @@ final class AppConfig: ObservableObject {
         let videoToolAvailable = exiftoolPath != nil || ffprobePath != nil
         let videoToolPath = exiftoolPath ?? ffprobePath ?? "nicht gefunden"
         let videoToolNote: String? = exiftoolPath != nil
-            ? "exiftool (empfohlen)"
-            : (ffprobePath != nil ? "ffprobe (Fallback)" : "brew install exiftool")
+            ? "exiftool (Video & HEIC)"
+            : (ffprobePath != nil ? "ffprobe (nur Video; für HEIC: brew install exiftool)" : "brew install exiftool")
 
         return [
             ToolCheckItem(
@@ -178,7 +178,7 @@ final class AppConfig: ObservableObject {
                 note: hasVenv ? "Projekt-.venv aktiv" : "Fallback auf System-Python"
             ),
             ToolCheckItem(
-                name: "Video-Metadaten",
+                name: "Metadaten (Video & HEIC)",
                 path: videoToolPath,
                 isAvailable: videoToolAvailable,
                 note: videoToolNote

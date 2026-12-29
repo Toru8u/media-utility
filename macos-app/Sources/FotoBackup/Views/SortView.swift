@@ -80,6 +80,9 @@ struct SortView: View {
                         .disabled(runner.isRunning)
                     Toggle("Jahresordner anlegen: JJJJ/JJJJ-MM-TT (--year-folders)", isOn: $config.sortYearFolders)
                         .disabled(runner.isRunning)
+                    Text("Unterstützte Formate: JPG, JPEG, PNG, HEIC, HEIF, MOV, MP4")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(6)

@@ -1,7 +1,7 @@
 """
 Media File Sorter
 
-Sorts media files (JPG, JPEG, PNG, MOV, MP4) into subdirectories based on metadata
+Sorts media files (JPG, JPEG, PNG, HEIC, HEIF, MOV, MP4) into subdirectories based on metadata
 timestamps. Supports flat YYYY-MM-DD/ folders (default) or YYYY/YYYY-MM-DD/ folders
 (--year-folders), idempotent timestamp prefixes, SHA-256 deduplication on collisions,
 non-destructive copying (--copy), and safe video metadata extraction via exiftool
@@ -35,6 +35,14 @@ try:
 except ImportError:
     tqdm = None
 
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+    HAS_PILLOW_HEIF = True
+except ImportError:
+    HAS_PILLOW_HEIF = False
+
 # EXIF tags & IFD pointer
 EXIF_IFD_TAG = 0x8769  # Exif Sub-IFD pointer in IFD0
 EXIF_TAG_DATETIME = 306  # IFD0 DateTime (file modification)
@@ -44,8 +52,15 @@ EXIF_TAG_DATETIME_DIGITIZED = 36868  # Exif Sub-IFD DateTimeDigitized
 MIN_VALID_YEAR = 1970
 MAX_VALID_YEAR = datetime.now().year + 1
 
-SUPPORTED_IMAGE_FORMATS = ["jpg", "jpeg", "png"]
+SUPPORTED_IMAGE_FORMATS = ["jpg", "jpeg", "png", "heic", "heif"]
+HEIF_FORMATS = {"heic", "heif"}
 SUPPORTED_VIDEO_FORMATS = ["mov", "mp4"]
+
+EXIFTOOL_IMAGE_TAGS = [
+    "DateTimeOriginal",
+    "CreateDate",
+    "ModifyDate",
+]
 
 TIMESTAMP_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_")
 EXIF_DATETIME_RE = re.compile(r"^(\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2})")
@@ -172,13 +187,75 @@ class MediaSorter:
 
         return dt if self.validate_date(dt) else None
 
+    def _extract_image_timestamp_exiftool(
+        self, filename: str
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Extract EXIF timestamp from HEIC/HEIF images using exiftool."""
+        file_name = Path(filename).name
+        if not shutil.which("exiftool"):
+            logger.warning(
+                "exiftool not found in PATH for HEIC/HEIF file %s. "
+                "Install with: brew install exiftool (or pip install pillow-heif)",
+                file_name,
+            )
+            return None, None
+
+        cmd = [
+            "exiftool",
+            "-json",
+            "-s",
+            *[f"-{tag}" for tag in EXIFTOOL_IMAGE_TAGS],
+            filename,
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+            if result.returncode != 0:
+                logger.error(
+                    "exiftool failed for %s (exit %d): %s",
+                    file_name,
+                    result.returncode,
+                    result.stderr.strip(),
+                )
+                return None, None
+
+            payload = json.loads(result.stdout or "[]")
+            if not payload or not isinstance(payload, list) or not isinstance(payload[0], dict):
+                logger.warning("No EXIF data found in %s", file_name)
+                return None, None
+
+            metadata = payload[0]
+            for tag in EXIFTOOL_IMAGE_TAGS:
+                raw_value = metadata.get(tag)
+                if not raw_value:
+                    continue
+                dt = self._parse_exif_datetime(raw_value)
+                if dt is not None:
+                    return dt.strftime("%Y-%m-%d"), dt.strftime("%Y-%m-%d_%H-%M-%S")
+                logger.warning(
+                    "Ignoring invalid EXIF timestamp in %s (%s): %r",
+                    file_name,
+                    tag,
+                    raw_value,
+                )
+
+            logger.warning("No valid timestamp tags found in %s", file_name)
+            return None, None
+        except Exception as e:
+            logger.error("Error reading EXIF via exiftool from %s: %s", file_name, e)
+            return None, None
+
     def get_image_timestamps(self, filename: str) -> Tuple[Optional[str], Optional[str]]:
         """
         Extract timestamp from image EXIF data, reading the Exif Sub-IFD (0x8769).
+        Uses exiftool for HEIC/HEIF when pillow-heif is not installed.
         Priority: Exif-IFD DateTimeOriginal (36867) -> Exif-IFD DateTimeDigitized (36868)
                   -> IFD0 DateTime (306).
         Returns: (short_date, long_datetime) as ('YYYY-MM-DD', 'YYYY-MM-DD_HH-MM-SS')
         """
+        ext = Path(filename).suffix.lstrip(".").lower()
+        if ext in HEIF_FORMATS and not HAS_PILLOW_HEIF:
+            return self._extract_image_timestamp_exiftool(filename)
+
         file_name = Path(filename).name
         try:
             with Image.open(filename) as img:
@@ -601,7 +678,7 @@ class MediaSorter:
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
-        description="Sort media files (JPG, JPEG, PNG, MOV, MP4) by metadata timestamps."
+        description="Sort media files (JPG, JPEG, PNG, HEIC, HEIF, MOV, MP4) by metadata timestamps."
     )
     parser.add_argument("src_dir", help="Source directory containing media files")
     parser.add_argument(

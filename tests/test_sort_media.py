@@ -294,6 +294,144 @@ class TestDeduplicationAndNaming:
         ).exists()
 
 
+def _create_heic(
+    path: Path,
+    color=(120, 140, 160),
+    date_time_original: Optional[str] = None,
+    create_date: Optional[str] = None,
+    modify_date: Optional[str] = None,
+) -> Path:
+    if not shutil.which("heif-enc"):
+        pytest.skip("heif-enc not available to synthesize test .heic")
+    tmp_jpg = path.with_suffix(".tmp.jpg")
+    Image.new("RGB", (32, 32), color=color).save(tmp_jpg, format="JPEG")
+    try:
+        enc = subprocess.run(
+            ["heif-enc", str(tmp_jpg), "-o", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert enc.returncode == 0, f"heif-enc failed: {enc.stderr}"
+    finally:
+        tmp_jpg.unlink(missing_ok=True)
+
+    tag_args = []
+    if date_time_original is not None:
+        tag_args.append(f"-DateTimeOriginal={date_time_original}")
+    if create_date is not None:
+        tag_args.append(f"-CreateDate={create_date}")
+    if modify_date is not None:
+        tag_args.append(f"-ModifyDate={modify_date}")
+
+    if tag_args:
+        if not shutil.which("exiftool"):
+            pytest.skip("exiftool not available to tag test .heic")
+        tag = subprocess.run(
+            ["exiftool", "-overwrite_original", *tag_args, str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert tag.returncode == 0, f"exiftool failed: {tag.stderr}"
+
+    return path
+
+
+class TestHeicSupport:
+    def test_heic_prefers_datetime_original_and_copies_file(self, tmp_path):
+        if not shutil.which("exiftool"):
+            pytest.skip("exiftool not installed")
+        src = tmp_path / "src"
+        dest = tmp_path / "dest"
+        src.mkdir()
+        dest.mkdir()
+
+        heic = _create_heic(
+            src / "IMG_7001.HEIC",
+            date_time_original="2024:08:15 16:45:10",
+            create_date="2025:01:02 03:04:05",
+            modify_date="2026:01:01 00:00:00",
+        )
+
+        sorter = MediaSorter(str(src), str(dest), copy_mode=True)
+        stats = sorter.run()
+
+        assert stats["copied"] == 1
+        assert stats["duplicates"] == 0
+        assert stats["failed"] == 0
+        assert heic.exists()
+        assert (dest / "2024-08-15" / "2024-08-15_16-45-10_IMG_7001.heic").exists()
+
+    def test_heic_duplicate_is_skipped(self, tmp_path):
+        if not shutil.which("exiftool"):
+            pytest.skip("exiftool not installed")
+        src = tmp_path / "src"
+        dest = tmp_path / "dest"
+        src.mkdir()
+        dest.mkdir()
+
+        _create_heic(
+            src / "IMG_7002.HEIC",
+            date_time_original="2024:08:15 16:45:10",
+        )
+
+        first_stats = MediaSorter(str(src), str(dest), copy_mode=True).run()
+        assert first_stats["copied"] == 1
+
+        second_stats = MediaSorter(str(src), str(dest), copy_mode=True).run()
+        assert second_stats["duplicates"] == 1
+        assert second_stats["copied"] == 0
+        assert not (dest / "2024-08-15" / "2024-08-15_16-45-10_IMG_7002_001.heic").exists()
+
+    def test_heic_without_exif_falls_back_to_birthtime(self, tmp_path, monkeypatch):
+        if not shutil.which("exiftool"):
+            pytest.skip("exiftool not installed")
+        src = tmp_path / "src"
+        dest = tmp_path / "dest"
+        src.mkdir()
+        dest.mkdir()
+
+        heic = _create_heic(src / "IMG_7003.heic")
+        birthtime = datetime(2023, 7, 4, 12, 30, 0).timestamp()
+        real_stat = os.stat
+        orig = real_stat(heic)
+
+        class _StatProxy:
+            st_birthtime = birthtime
+            st_ctime = datetime(2021, 1, 1, 0, 0, 0).timestamp()
+            st_mtime = datetime(2025, 1, 1, 0, 0, 0).timestamp()
+
+            def __getattr__(self, name):
+                return getattr(orig, name)
+
+        fake_stat = _StatProxy()
+
+        def patched_stat(path, *args, **kwargs):
+            if str(path) == str(heic):
+                return fake_stat
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(sort_media.os, "stat", patched_stat)
+
+        sorter = MediaSorter(str(src), str(dest), copy_mode=True)
+        stats = sorter.run()
+
+        assert stats["copied"] == 1
+        assert (dest / "2023-07-04" / "2023-07-04_12-30-00_IMG_7003.heic").exists()
+
+    def test_collect_files_includes_heic_and_heif_case_insensitive(self, tmp_path):
+        (tmp_path / "a.HEIC").write_bytes(b"1")
+        (tmp_path / "b.heif").write_bytes(b"2")
+        (tmp_path / "c.HEIF").write_bytes(b"3")
+        (tmp_path / "d.JPG").write_bytes(b"4")
+        (tmp_path / "e.txt").write_bytes(b"5")
+
+        sorter = MediaSorter(str(tmp_path), str(tmp_path))
+        names = [Path(p).name for p in sorter.collect_files(sort_media.SUPPORTED_IMAGE_FORMATS)]
+        assert names == ["a.HEIC", "b.heif", "c.HEIF", "d.JPG"]
+
+
 class TestModesAndCli:
     def test_dry_run_makes_no_filesystem_changes(self, tmp_path):
         src = tmp_path / "src"
