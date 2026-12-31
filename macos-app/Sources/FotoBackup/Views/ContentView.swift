@@ -3,6 +3,8 @@ import SwiftUI
 private enum AppTab: String, CaseIterable, Identifiable {
     case sort = "1. Sortieren"
     case backup = "2. Backup"
+    case compare = "3. Vergleichen"
+    case duplicates = "4. Duplikate"
 
     var id: String { rawValue }
 }
@@ -11,6 +13,8 @@ struct ContentView: View {
     @StateObject private var config = AppConfig()
     @StateObject private var sortRunner = ProcessRunner()
     @StateObject private var backupRunner = ProcessRunner()
+    @StateObject private var compareRunner = ProcessRunner()
+    @StateObject private var duplicatesRunner = ProcessRunner()
     @StateObject private var mountMonitor = MountMonitor()
 
     @State private var selectedTab: AppTab = .sort
@@ -23,6 +27,10 @@ struct ContentView: View {
                 SortView(config: config, runner: sortRunner)
             case .backup:
                 BackupView(config: config, runner: backupRunner, mountMonitor: mountMonitor)
+            case .compare:
+                CompareView(config: config, runner: compareRunner)
+            case .duplicates:
+                DuplicatesView(config: config, runner: duplicatesRunner)
             }
         }
         .toolbar {
@@ -33,7 +41,7 @@ struct ContentView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 260)
+                .frame(width: 460)
             }
 
             ToolbarItem(placement: .primaryAction) {
@@ -47,6 +55,20 @@ struct ContentView: View {
                 }
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            HStack {
+                Spacer()
+                Text("FotoBackup v\(AppConfig.appVersion)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .overlay(alignment: .top) {
+                Divider()
+            }
+        }
     }
 }
 
@@ -56,8 +78,17 @@ struct SettingsPopoverView: View {
     var body: some View {
         let checks = config.toolStatus()
         VStack(alignment: .leading, spacing: 12) {
-            Text("Einstellungen & Tool-Check")
-                .font(.headline)
+            HStack(alignment: .firstTextBaseline) {
+                Text("Einstellungen & Tool-Check")
+                    .font(.headline)
+                Spacer()
+                Text("v\(AppConfig.appVersion)")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.secondary.opacity(0.14)))
+            }
 
             FolderPickerRow(
                 title: "Skript-Ordner (enthält sort-media.py & sync-backup.sh)",

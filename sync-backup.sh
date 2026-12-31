@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERSION="1.3.0"
+if [[ -f "${SCRIPT_DIR}/VERSION" ]]; then
+    VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/VERSION")"
+fi
+
 # Default paths (override via environment variables or CLI flags)
 SRC_DIR="${BACKUP_SRC_DIR:-$HOME/Pictures/Sortiert}"
 NAS_DEST="${BACKUP_NAS_DEST:-/Volumes/photo}"
@@ -10,7 +16,7 @@ LOG_FILE=""
 
 print_usage() {
     cat <<EOF
-Usage: $(basename "$0") [OPTIONS]
+Usage: $(basename "$0") [OPTIONS] (v${VERSION})
 
 Synchronizes sorted photo/video archives to Synology NAS and an external HDD
 using rsync (--ignore-existing --checksum --exclude '.DS_Store').
@@ -23,6 +29,7 @@ Options:
       --hdd DIR        External HDD destination (default: $HDD_DEST; use 'none' or '' to skip)
   -n, --dry-run        Simulate rsync without writing any files (recommended for first run)
   -l, --log-file FILE  Append log output to FILE
+  -V, --version        Show version number and exit
   -h, --help           Show this help message and exit
 
 Environment overrides:
@@ -138,6 +145,10 @@ while [[ $# -gt 0 ]]; do
             LOG_FILE="$2"
             shift 2
             ;;
+        -V|--version)
+            echo "$(basename "$0") ${VERSION}"
+            exit 0
+            ;;
         -h|--help)
             print_usage
             exit 0
@@ -189,7 +200,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 log_msg "============================================================"
-log_msg "Photo Backup Sync - Starting"
+log_msg "Photo Backup Sync v${VERSION} - Starting"
 log_msg "Source: $SRC_DIR"
 log_msg "Dry run: $([[ "$DRY_RUN" -eq 1 ]] && echo "yes" || echo "no")"
 if [[ -n "$LOG_FILE" ]]; then

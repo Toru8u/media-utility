@@ -22,10 +22,32 @@ final class AppConfig: ObservableObject {
         static let hddDestDir = "fotoBackup.hddDestDir"
         static let nasEnabled = "fotoBackup.nasEnabled"
         static let hddEnabled = "fotoBackup.hddEnabled"
+        static let compareSourceDir = "fotoBackup.compareSourceDir"
+        static let compareDestDir = "fotoBackup.compareDestDir"
+        static let duplicatesRootDir = "fotoBackup.duplicatesRootDir"
     }
 
     static let defaultNasDestDir = "/Volumes/photo"
     static let defaultHddDestDir = "/Volumes/BackupHDD/Fotos"
+
+    static var appVersion: String {
+        if Bundle.main.bundleURL.pathExtension == "app",
+           let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let scriptsDir = detectDefaultScriptsDir()
+        if !scriptsDir.isEmpty {
+            let versionURL = URL(fileURLWithPath: scriptsDir).appendingPathComponent("VERSION")
+            if let text = try? String(contentsOf: versionURL, encoding: .utf8) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return "1.3.0"
+    }
 
     static func detectDefaultScriptsDir() -> String {
         let fm = FileManager.default
@@ -81,6 +103,15 @@ final class AppConfig: ObservableObject {
     @Published var hddEnabled: Bool {
         didSet { defaults.set(hddEnabled, forKey: Keys.hddEnabled) }
     }
+    @Published var compareSourceDir: String {
+        didSet { defaults.set(compareSourceDir, forKey: Keys.compareSourceDir) }
+    }
+    @Published var compareDestDir: String {
+        didSet { defaults.set(compareDestDir, forKey: Keys.compareDestDir) }
+    }
+    @Published var duplicatesRootDir: String {
+        didSet { defaults.set(duplicatesRootDir, forKey: Keys.duplicatesRootDir) }
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -98,6 +129,9 @@ final class AppConfig: ObservableObject {
         self.hddDestDir = defaults.string(forKey: Keys.hddDestDir) ?? Self.defaultHddDestDir
         self.nasEnabled = defaults.object(forKey: Keys.nasEnabled) as? Bool ?? true
         self.hddEnabled = defaults.object(forKey: Keys.hddEnabled) as? Bool ?? true
+        self.compareSourceDir = defaults.string(forKey: Keys.compareSourceDir) ?? defaultSortDest
+        self.compareDestDir = defaults.string(forKey: Keys.compareDestDir) ?? Self.defaultNasDestDir
+        self.duplicatesRootDir = defaults.string(forKey: Keys.duplicatesRootDir) ?? defaultSortDest
     }
 
     var normalizedScriptsDir: String {
@@ -111,6 +145,14 @@ final class AppConfig: ObservableObject {
 
     var syncScriptPath: String {
         "\(normalizedScriptsDir)/sync-backup.sh"
+    }
+
+    var compareScriptPath: String {
+        "\(normalizedScriptsDir)/compare-media.py"
+    }
+
+    var duplicatesScriptPath: String {
+        "\(normalizedScriptsDir)/find-duplicates.py"
     }
 
     var sortLogPath: String {
@@ -170,6 +212,18 @@ final class AppConfig: ObservableObject {
                 isAvailable: fm.isExecutableFile(atPath: syncScriptPath),
                 note: fm.fileExists(atPath: syncScriptPath) && !fm.isExecutableFile(atPath: syncScriptPath)
                     ? "nicht ausführbar (chmod +x)" : nil
+            ),
+            ToolCheckItem(
+                name: "compare-media.py",
+                path: compareScriptPath,
+                isAvailable: fm.fileExists(atPath: compareScriptPath),
+                note: nil
+            ),
+            ToolCheckItem(
+                name: "find-duplicates.py",
+                path: duplicatesScriptPath,
+                isAvailable: fm.fileExists(atPath: duplicatesScriptPath),
+                note: nil
             ),
             ToolCheckItem(
                 name: "Python (.venv)",

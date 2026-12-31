@@ -4,6 +4,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="FotoBackup"
+APP_VERSION="1.3.0"
+if [[ -f "${REPO_ROOT}/VERSION" ]]; then
+    APP_VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
+fi
 APP_BUNDLE="${REPO_ROOT}/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -19,7 +23,7 @@ if [[ ! -f "$BIN_PATH" ]]; then
     exit 1
 fi
 
-echo "Packaging ${APP_BUNDLE} ..."
+echo "Packaging ${APP_BUNDLE} (v${APP_VERSION}) ..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "${MACOS_DIR}/${APP_NAME}"
@@ -54,9 +58,9 @@ ${ICON_PLIST_ENTRY}
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${APP_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

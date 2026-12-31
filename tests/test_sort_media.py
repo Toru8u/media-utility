@@ -514,3 +514,16 @@ class TestModesAndCli:
         assert "Dry run mode: True" in log_content
         assert "2024/2024-11-20/2024-11-20_19-45-00_IMG_6001.jpg" in log_content
         assert "Duplicates skipped: 0" in log_content
+
+    def test_version_matches_version_file_and_cli_flag(self):
+        expected = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        assert sort_media.__version__ == expected
+
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0
+        assert expected in result.stdout

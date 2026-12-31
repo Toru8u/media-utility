@@ -86,6 +86,21 @@ FFPROBE_TAGS = [
 logger = logging.getLogger(__name__)
 
 
+def _load_version() -> str:
+    """Read application version from repository VERSION file."""
+    version_file = Path(__file__).resolve().parent / "VERSION"
+    try:
+        value = version_file.read_text(encoding="utf-8").strip()
+        if value:
+            return value
+    except OSError:
+        pass
+    return "1.3.0"
+
+
+__version__ = _load_version()
+
+
 def setup_logging(log_file: Optional[str] = "media_sorter.log") -> None:
     """Configure console and optional file logging without creating duplicate handlers."""
     root_logger = logging.getLogger()
@@ -651,7 +666,7 @@ class MediaSorter:
         """Main execution method."""
         mode_label = "copy" if self.copy_mode else "move"
         logger.info("=" * 60)
-        logger.info("Media Sorter - Starting")
+        logger.info("Media Sorter v%s - Starting", __version__)
         logger.info("Source directory: %s", self.src_dir)
         logger.info("Destination directory: %s", self.dest_dir)
         logger.info("Mode: %s", mode_label)
@@ -706,6 +721,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--log-file",
         default="media_sorter.log",
         help="Path to log file (default: media_sorter.log)",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     return parser.parse_args(argv)
 

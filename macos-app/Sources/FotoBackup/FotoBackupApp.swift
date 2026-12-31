@@ -19,8 +19,8 @@ struct FotoBackupApp: App {
     var body: some Scene {
         WindowGroup("FotoBackup") {
             ContentView()
-                .frame(minWidth: 760, minHeight: 600)
+                .frame(minWidth: 860, minHeight: 640)
         }
-        .defaultSize(width: 860, height: 680)
+        .defaultSize(width: 960, height: 740)
     }
 }
