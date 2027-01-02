@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 SCRIPT_PATH = REPO_ROOT / "compare-media.py"
 
 
@@ -249,3 +251,194 @@ class TestCliAndConfirmation:
             check=False,
         )
         assert overlap.returncode == 1
+
+
+class TestTwoWayAndHashCache:
+    def test_hash_cache_hits_and_invalidates_on_change(self, tmp_path):
+        from hash_cache import HashCache
+
+        cache_file = tmp_path / "cache.sqlite"
+        target = _write(tmp_path / "a.jpg", b"HELLO_CACHE_" * 20)
+        st = target.stat()
+
+        with HashCache(cache_path=cache_file, enabled=True) as cache:
+            assert cache.get_full(target, st.st_size, st.st_mtime_ns) is None
+            assert cache.misses == 1
+            cache.set_full(target, st.st_size, st.st_mtime_ns, "deadbeef")
+
+        # Re-open persisted cache
+        with HashCache(cache_path=cache_file, enabled=True) as cache2:
+            assert cache2.get_full(target, st.st_size, st.st_mtime_ns) == "deadbeef"
+            assert cache2.hits == 1
+            # Changed mtime invalidates entry
+            assert cache2.get_full(target, st.st_size, st.st_mtime_ns + 1) is None
+            assert cache2.misses == 1
+
+    def test_two_way_detects_identical_relocated_master_only_and_backup_only(self, tmp_path):
+        from hash_cache import HashCache
+
+        master = tmp_path / "ssd"
+        backup = tmp_path / "nas"
+        cache_file = tmp_path / "cache.sqlite"
+
+        # 1. Identical same path
+        _write(master / "2022-01-01" / "same.jpg", b"SAME_PATH_DATA" * 10)
+        _write(backup / "2022-01-01" / "same.jpg", b"SAME_PATH_DATA" * 10)
+
+        # 2. Relocated / renamed on Master relative to Backup
+        _write(master / "2022-07-14" / "2022-07-14_15-00-00_moved.heic", b"MOVED_FILE_BYTES" * 10)
+        _write(backup / "alt_unsortiert" / "moved.heic", b"MOVED_FILE_BYTES" * 10)
+
+        # 3. Only on Master
+        _write(master / "2022-08-01" / "only_master.mov", b"MASTER_ONLY_DATA")
+
+        # 4. Only on Backup
+        _write(backup / "2022-09-01" / "only_backup.jpg", b"BACKUP_ONLY_DATA_LONGER")
+
+        with HashCache(cache_path=cache_file, enabled=True) as cache:
+            report = MediaComparator(str(master), str(backup), cache=cache).compare_two_way()
+
+        assert report.mode == "two_way"
+        assert report.summary.identical_same_path == 1
+        assert report.summary.relocated_count == 1
+        assert report.summary.new_count == 1
+        assert report.summary.only_in_backup_count == 1
+        assert report.relocated_files[0].backup_rel_path == "alt_unsortiert/moved.heic"
+        assert report.relocated_files[0].target_backup_rel_path == "2022-07-14/2022-07-14_15-00-00_moved.heic"
+        assert report.new_files[0].rel_path == "2022-08-01/only_master.mov"
+        assert report.only_in_backup_files[0].rel_path == "2022-09-01/only_backup.jpg"
+
+        # Align structure + push + pull
+        with HashCache(cache_path=cache_file, enabled=True) as cache2:
+            r_ok, r_fail = compare_media.relocate_backup_files(
+                report.relocated_files, backup, dry_run=False, cache=cache2
+            )
+            assert r_ok == 1 and r_fail == 0
+        # Empty old folder removed on Backup
+        assert not (backup / "alt_unsortiert").exists()
+        assert (backup / "2022-07-14" / "2022-07-14_15-00-00_moved.heic").exists()
+
+        c_ok, c_fail = compare_media.copy_selected_files(report.new_files, backup, dry_run=False)
+        assert c_ok == 1 and c_fail == 0
+        assert (backup / "2022-08-01" / "only_master.mov").exists()
+
+        pull_items = [
+            compare_media.CompareNewFile(
+                rel_path=i.rel_path,
+                abs_path=i.abs_path,
+                proposed_rel_path=i.proposed_rel_path,
+                size_bytes=i.size_bytes,
+                name_collision=i.name_collision,
+            )
+            for i in report.only_in_backup_files
+        ]
+        p_ok, p_fail = compare_media.copy_selected_files(pull_items, master, dry_run=False)
+        assert p_ok == 1 and p_fail == 0
+        assert (master / "2022-09-01" / "only_backup.jpg").exists()
+
+        # Second scan should be 100% in sync AND hit the HashCache!
+        with HashCache(cache_path=cache_file, enabled=True) as cache3:
+            after = MediaComparator(str(master), str(backup), cache=cache3).compare_two_way()
+        assert after.summary.identical_same_path == 4
+        assert after.summary.relocated_count == 0
+        assert after.summary.new_count == 0
+        assert after.summary.only_in_backup_count == 0
+        assert after.summary.cache_hits > 0
+
+    def test_two_way_relocation_swap_safe_two_phase(self, tmp_path):
+        master = tmp_path / "ssd"
+        backup = tmp_path / "nas"
+        _write(master / "a.jpg", b"CONTENT_A" * 20)
+        _write(master / "b.jpg", b"CONTENT_B" * 20)
+        # Swapped on Backup!
+        _write(backup / "b.jpg", b"CONTENT_A" * 20)
+        _write(backup / "a.jpg", b"CONTENT_B" * 20)
+
+        report = MediaComparator(str(master), str(backup)).compare_two_way()
+        assert report.summary.relocated_count == 2
+        ok, fail = compare_media.relocate_backup_files(report.relocated_files, backup, dry_run=False)
+        assert ok == 2 and fail == 0
+        assert (backup / "a.jpg").read_bytes() == b"CONTENT_A" * 20
+        assert (backup / "b.jpg").read_bytes() == b"CONTENT_B" * 20
+
+    def test_progress_flag_emits_structured_json_lines(self, tmp_path):
+        master = tmp_path / "ssd"
+        backup = tmp_path / "nas"
+        backup.mkdir()
+        _write(master / "2022-01-01" / "one.jpg", b"ONE_FILE_DATA")
+
+        with_prog = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(master), str(backup), "--two-way", "--no-cache", "--progress"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert with_prog.returncode == 0
+        prog_lines = [line for line in with_prog.stdout.splitlines() if line.startswith("@@PROGRESS ")]
+        assert len(prog_lines) >= 2
+        payload = json.loads(prog_lines[-1][len("@@PROGRESS "):])
+        assert "phase" in payload and "current" in payload and "total" in payload
+
+        without_prog = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(master), str(backup), "--two-way", "--no-cache"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert "@@PROGRESS " not in without_prog.stdout
+
+    def test_atomic_copy_cleans_temp_file_on_stop_request(self, tmp_path):
+        from progress_reporter import StopRequested, StopToken, atomic_copy2
+
+        src = _write(tmp_path / "src.bin", b"X" * (2 * 1024 * 1024))
+        dst = tmp_path / "dest_dir" / "target.bin"
+        token = StopToken()
+
+        def stop_after_first_chunk(_n):
+            token.request()
+
+        with pytest.raises(StopRequested):
+            atomic_copy2(src, dst, stop_token=token, chunk_size=512 * 1024, on_bytes=stop_after_first_chunk)
+
+        assert not dst.exists()
+        assert list((tmp_path / "dest_dir").iterdir()) == []
+
+    def test_stop_token_flushes_hash_cache(self, tmp_path):
+        from hash_cache import HashCache
+        from progress_reporter import StopRequested, StopToken
+
+        master = tmp_path / "ssd"
+        backup = tmp_path / "nas"
+        cache_file = tmp_path / "cache.sqlite"
+        _write(master / "a.jpg", b"AAAA" * 100)
+        _write(backup / "a.jpg", b"AAAA" * 100)
+        _write(master / "b.jpg", b"BBBB" * 100)
+        _write(backup / "b.jpg", b"BBBB" * 100)
+        _write(master / "c.jpg", b"CCCC" * 100)
+        _write(backup / "c.jpg", b"CCCC" * 100)
+
+        token = StopToken()
+
+        class _StoppingProgress:
+            def __init__(self):
+                self.seen = 0
+
+            def emit(self, **kwargs):
+                if kwargs.get("phase") == "Pass 1/2: Vergleiche gleiche Pfade":
+                    self.seen += 1
+                    if self.seen == 2:
+                        token.request()
+
+        cache = HashCache(cache_path=cache_file, enabled=True)
+        try:
+            with pytest.raises(StopRequested):
+                MediaComparator(
+                    str(master), str(backup), cache=cache, progress=_StoppingProgress(), stop_token=token
+                ).compare_two_way()
+        finally:
+            cache.close()
+
+        # Re-open cache and confirm the first file's hash was persisted even though run stopped early
+        st_a = (master / "a.jpg").stat()
+        with HashCache(cache_path=cache_file, enabled=True) as reopened:
+            assert reopened.get_full(master / "a.jpg", st_a.st_size, st_a.st_mtime_ns) is not None

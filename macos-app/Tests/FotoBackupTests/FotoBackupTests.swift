@@ -178,4 +178,83 @@ final class FotoBackupTests: XCTestCase {
         XCTAssertEqual(report.groups.first?.files.first?.recommendedKeep, true)
         XCTAssertEqual(report.groups.first?.files.last?.hasCopySuffix, true)
     }
+
+    func testTwoWayCompareReportJSONDecoding() throws {
+        let json = """
+        {
+          "version": "1.4.0",
+          "mode": "two_way",
+          "src_dir": "/tmp/ssd",
+          "dest_dir": "/tmp/nas",
+          "summary": {
+            "source_total": 4,
+            "already_present": 1,
+            "new_count": 1,
+            "source_duplicates": 0,
+            "new_total_bytes": 1024,
+            "identical_same_path": 1,
+            "relocated_count": 1,
+            "only_in_backup_count": 1,
+            "only_in_backup_bytes": 2048,
+            "cache_hits": 6,
+            "cache_misses": 2
+          },
+          "new_files": [
+            {
+              "rel_path": "2022-08-01/new.mov",
+              "abs_path": "/tmp/ssd/2022-08-01/new.mov",
+              "proposed_rel_path": "2022-08-01/new.mov",
+              "size_bytes": 1024,
+              "name_collision": false
+            }
+          ],
+          "already_present_files": [],
+          "source_duplicate_files": [],
+          "relocated_files": [
+            {
+              "master_rel_path": "2022-07-14/moved.heic",
+              "backup_rel_path": "alt/moved.heic",
+              "backup_abs_path": "/tmp/nas/alt/moved.heic",
+              "target_backup_rel_path": "2022-07-14/moved.heic",
+              "size_bytes": 512,
+              "target_occupied": false
+            }
+          ],
+          "only_in_backup_files": [
+            {
+              "rel_path": "2022-09-01/old.jpg",
+              "abs_path": "/tmp/nas/2022-09-01/old.jpg",
+              "proposed_rel_path": "2022-09-01/old.jpg",
+              "size_bytes": 2048,
+              "name_collision": false
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let report = try JSONDecoder().decode(CompareReport.self, from: json)
+        XCTAssertEqual(report.mode, "two_way")
+        XCTAssertEqual(report.summary.identicalSamePath, 1)
+        XCTAssertEqual(report.summary.relocatedCount, 1)
+        XCTAssertEqual(report.summary.onlyInBackupCount, 1)
+        XCTAssertEqual(report.summary.cacheHits, 6)
+        XCTAssertEqual(report.summary.cacheMisses, 2)
+        XCTAssertEqual(report.relocatedFiles.first?.backupRelPath, "alt/moved.heic")
+        XCTAssertEqual(report.onlyInBackupFiles.first?.relPath, "2022-09-01/old.jpg")
+    }
+
+    func testLogParserParsesProgressLine() {
+        let line = #"@@PROGRESS {"phase":"Pass 1/2: Vergleiche gleiche Pfade","current":42,"total":100,"detail":"2022-07-14/IMG_1.heic","cache_hits":30,"bytes_done":1024,"bytes_total":4096}"#
+        let progress = LogParser.parseProgressLine(line)
+        XCTAssertNotNil(progress)
+        XCTAssertEqual(progress?.phase, "Pass 1/2: Vergleiche gleiche Pfade")
+        XCTAssertEqual(progress?.current, 42)
+        XCTAssertEqual(progress?.total, 100)
+        XCTAssertEqual(progress?.cacheHits, 30)
+        XCTAssertEqual(progress?.bytesDone, 1024)
+        XCTAssertEqual(progress?.bytesTotal, 4096)
+        XCTAssertEqual(progress?.fraction, 0.25)
+
+        XCTAssertNil(LogParser.parseProgressLine("2027-01-02 - INFO - Normal log line"))
+    }
 }

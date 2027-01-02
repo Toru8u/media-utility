@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 private enum AppTab: String, CaseIterable, Identifiable {
@@ -33,6 +34,8 @@ struct ContentView: View {
                 DuplicatesView(config: config, runner: duplicatesRunner)
             }
         }
+        .navigationTitle("FotoBackup")
+        .navigationSubtitle("v\(AppConfig.appVersion)")
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("Modus", selection: $selectedTab) {
@@ -45,13 +48,23 @@ struct ContentView: View {
             }
 
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showSettings.toggle()
-                } label: {
-                    Label("Einstellungen", systemImage: "gearshape")
-                }
-                .popover(isPresented: $showSettings, arrowEdge: .bottom) {
-                    SettingsPopoverView(config: config)
+                HStack(spacing: 8) {
+                    Text("v\(AppConfig.appVersion)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                        .help("Installierte Version von FotoBackup")
+
+                    Button {
+                        showSettings.toggle()
+                    } label: {
+                        Label("Einstellungen", systemImage: "gearshape")
+                    }
+                    .popover(isPresented: $showSettings, arrowEdge: .bottom) {
+                        SettingsPopoverView(config: config)
+                    }
                 }
             }
         }
@@ -94,6 +107,27 @@ struct SettingsPopoverView: View {
                 title: "Skript-Ordner (enthält sort-media.py & sync-backup.sh)",
                 path: $config.scriptsDir
             )
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Ton bei Abschluss abspielen (+ Dock-Hinweis im Hintergrund)", isOn: $config.playCompletionSound)
+                HStack(spacing: 8) {
+                    Picker("Ton:", selection: $config.completionSoundName) {
+                        ForEach(AppConfig.availableSounds, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                    .frame(width: 180)
+                    .disabled(!config.playCompletionSound)
+
+                    Button("Test") {
+                        NSSound(named: NSSound.Name(config.completionSoundName))?.play()
+                    }
+                    .controlSize(.small)
+                    .disabled(!config.playCompletionSound)
+                }
+            }
 
             Divider()
 

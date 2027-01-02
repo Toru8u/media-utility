@@ -43,6 +43,24 @@ try:
 except ImportError:
     HAS_PILLOW_HEIF = False
 
+try:
+    from progress_reporter import (
+        ProgressReporter,
+        StopRequested,
+        StopToken,
+        atomic_copy2,
+        install_signal_handlers,
+    )
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from progress_reporter import (
+        ProgressReporter,
+        StopRequested,
+        StopToken,
+        atomic_copy2,
+        install_signal_handlers,
+    )
+
 # EXIF tags & IFD pointer
 EXIF_IFD_TAG = 0x8769  # Exif Sub-IFD pointer in IFD0
 EXIF_TAG_DATETIME = 306  # IFD0 DateTime (file modification)
@@ -95,7 +113,7 @@ def _load_version() -> str:
             return value
     except OSError:
         pass
-    return "1.3.0"
+    return "1.4.0"
 
 
 __version__ = _load_version()
@@ -157,6 +175,8 @@ class MediaSorter:
         copy_mode: bool = False,
         year_folders: bool = False,
         video_tool: Optional[str] = None,
+        progress: Optional[ProgressReporter] = None,
+        stop_token: Optional[StopToken] = None,
     ):
         self.src_dir = src_dir
         self.dest_dir = dest_dir
@@ -164,6 +184,8 @@ class MediaSorter:
         self.copy_mode = copy_mode
         self.year_folders = year_folders
         self.video_tool = video_tool if video_tool is not None else detect_video_tool()
+        self.progress = progress
+        self.stop_token = stop_token
         self.stats: Dict[str, int] = {
             "processed": 0,
             "moved": 0,
@@ -614,7 +636,7 @@ class MediaSorter:
                 if self.dry_run:
                     logger.info("[DRY RUN] Would copy: %s -> %s", file_name, rel_target)
                 else:
-                    shutil.copy2(file_path, target_path)
+                    atomic_copy2(Path(file_path), Path(target_path), stop_token=self.stop_token)
                     logger.info("Copied: %s -> %s", file_name, rel_target)
                 self.stats["copied"] += 1
             else:
@@ -628,6 +650,8 @@ class MediaSorter:
             self.stats["processed"] += 1
             return True
 
+        except StopRequested:
+            raise
         except Exception as e:
             logger.error("Error processing %s: %s", file_name, e)
             self.stats["failed"] += 1
@@ -654,12 +678,23 @@ class MediaSorter:
             return
 
         logger.info("Found %d %s file(s) to process", len(all_files), file_type)
+        phase = "Sortiere Bilder" if file_type == "image" else "Sortiere Videos"
+        total = len(all_files)
         iterator = (
             tqdm(all_files, desc=f"Processing {file_type}s", unit="file")
-            if tqdm
+            if (tqdm and not (self.progress and self.progress.enabled))
             else all_files
         )
-        for file_path in iterator:
+        for idx, file_path in enumerate(iterator, start=1):
+            if self.stop_token is not None:
+                self.stop_token.check()
+            if self.progress is not None:
+                self.progress.emit(
+                    phase=phase,
+                    current=idx,
+                    total=total,
+                    detail=Path(file_path).name,
+                )
             self.process_file(file_path, file_type)
 
     def run(self) -> Dict[str, int]:
@@ -723,6 +758,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Path to log file (default: media_sorter.log)",
     )
     parser.add_argument(
+        "--progress",
+        action="store_true",
+        help="Emit throttled @@PROGRESS JSON lines for GUI progress bars",
+    )
+    parser.add_argument(
         "-V",
         "--version",
         action="version",
@@ -762,6 +802,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         sys.exit(1)
 
     setup_logging(args.log_file)
+    stop_token = StopToken()
+    install_signal_handlers(stop_token)
+    progress = ProgressReporter(enabled=args.progress)
 
     sorter = MediaSorter(
         src_dir=src_dir,
@@ -770,8 +813,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         copy_mode=args.copy,
         year_folders=args.year_folders,
         video_tool=video_tool,
+        progress=progress,
+        stop_token=stop_token,
     )
-    sorter.run()
+    try:
+        sorter.run()
+    except StopRequested:
+        logger.warning("Sauber abgebrochen — unfertige Temp-Dateien wurden entfernt.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":

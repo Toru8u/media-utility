@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="1.3.0"
+VERSION="1.4.0"
 if [[ -f "${SCRIPT_DIR}/VERSION" ]]; then
     VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/VERSION")"
 fi

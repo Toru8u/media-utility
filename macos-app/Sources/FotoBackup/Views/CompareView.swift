@@ -3,8 +3,8 @@ import SwiftUI
 
 private enum CompareAction {
     case scan
-    case dryRunCopy
-    case applyCopy
+    case dryRunApply
+    case apply
 }
 
 struct CompareView: View {
@@ -12,65 +12,82 @@ struct CompareView: View {
     @ObservedObject var runner: ProcessRunner
 
     @State private var report: CompareReport?
-    @State private var selectedPaths: Set<String> = []
+    @State private var selectedRelocations: Set<String> = []
+    @State private var selectedMasterToBackup: Set<String> = []
+    @State private var selectedBackupToMaster: Set<String> = []
     @State private var lastAction: CompareAction?
     @State private var lastReportURL: URL?
-    @State private var lastSelectionURL: URL?
+    @State private var tempSelectionURLs: [URL] = []
     @State private var showConfirmAlert = false
-    @State private var showAlreadyPresent = false
     @State private var showLogConsole = false
 
-    private var sourceExists: Bool {
-        isExistingDirectory(config.compareSourceDir)
-    }
-
-    private var destExists: Bool {
-        isExistingDirectory(config.compareDestDir)
-    }
-
-    private var scriptExists: Bool {
-        FileManager.default.fileExists(atPath: config.compareScriptPath)
-    }
+    private var sourceExists: Bool { isExistingDirectory(config.compareSourceDir) }
+    private var destExists: Bool { isExistingDirectory(config.compareDestDir) }
+    private var scriptExists: Bool { FileManager.default.fileExists(atPath: config.compareScriptPath) }
 
     private var validationMessage: String? {
         if !scriptExists {
             return "compare-media.py nicht gefunden unter \(config.compareScriptPath). Bitte Skript-Ordner in den Einstellungen prüfen."
         }
         if config.compareSourceDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "Bitte einen Quellordner auswählen oder per Drag & Drop ablegen."
+            return "Bitte einen Master-/Quellordner auswählen oder per Drag & Drop ablegen."
         }
         if !sourceExists {
-            return "Quellordner existiert nicht."
+            return "Master-/Quellordner existiert nicht."
         }
         if config.compareDestDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "Bitte einen Ziel-/Archivordner auswählen."
+            return "Bitte einen Backup-/Zielordner auswählen."
         }
         if !destExists {
-            return "Ziel-/Archivordner existiert nicht (oder Volume ist nicht gemountet)."
+            return "Backup-/Zielordner existiert nicht (oder Volume ist nicht gemountet)."
         }
         return nil
     }
 
-    private var canScan: Bool {
-        validationMessage == nil && !runner.isRunning
+    private var canScan: Bool { validationMessage == nil && !runner.isRunning }
+
+    private var totalSelectedOps: Int {
+        selectedRelocations.count + selectedMasterToBackup.count + selectedBackupToMaster.count
     }
 
-    private var selectedItems: [CompareNewFile] {
-        guard let report else { return [] }
-        return report.newFiles.filter { selectedPaths.contains($0.relPath) }
+    private var selectedPushBytes: Int64 {
+        guard let report else { return 0 }
+        return report.newFiles.filter { selectedMasterToBackup.contains($0.relPath) }.reduce(0) { $0 + $1.sizeBytes }
     }
 
-    private var selectedTotalBytes: Int64 {
-        selectedItems.reduce(0) { $0 + $1.sizeBytes }
+    private var selectedPullBytes: Int64 {
+        guard let report else { return 0 }
+        return report.onlyInBackupFiles.filter { selectedBackupToMaster.contains($0.relPath) }.reduce(0) { $0 + $1.sizeBytes }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Folder selection
+            // Folder & Mode selection
             GroupBox {
                 VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        Picker("Modus:", selection: $config.compareTwoWay) {
+                            Text("2-Wege (Master SSD ↔ Backup NAS)").tag(true)
+                            Text("1-Weg (Quelle → Ziel)").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 420)
+                        .disabled(runner.isRunning)
+
+                        Spacer()
+
+                        Toggle("Hash-Cache (SQLite)", isOn: $config.compareUseCache)
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                            .disabled(runner.isRunning)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+
                     FolderPickerRow(
-                        title: "Quelle (zu prüfende Dateien, z. B. neu sortiert)",
+                        title: config.compareTwoWay
+                            ? "Master (z. B. SSD — führende Ordnerstruktur)"
+                            : "Quelle (zu prüfende Dateien)",
                         path: $config.compareSourceDir,
                         isDisabled: runner.isRunning
                     )
@@ -87,7 +104,9 @@ struct CompareView: View {
                     .padding(.horizontal, 8)
 
                     FolderPickerRow(
-                        title: "Ziel / Archiv (Bestand, z. B. Backup 2022)",
+                        title: config.compareTwoWay
+                            ? "Backup (z. B. NAS — wird an Master angeglichen)"
+                            : "Ziel / Archiv (Bestand)",
                         path: $config.compareDestDir,
                         isDisabled: runner.isRunning
                     )
@@ -108,22 +127,17 @@ struct CompareView: View {
                 }
             }
 
-            // Scan action bar
+            // Scan bar
             HStack(spacing: 10) {
                 Button {
                     startScan()
                 } label: {
-                    Label("Vergleichen", systemImage: "magnifyingglass")
+                    Label(config.compareTwoWay ? "2-Wege vergleichen" : "Vergleichen", systemImage: "magnifyingglass")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canScan)
 
                 if runner.isRunning {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(lastAction == .scan ? "Vergleiche Inhalte …" : "Kopiere Dateien …")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     Button(role: .destructive) {
                         runner.cancel()
                     } label: {
@@ -133,154 +147,151 @@ struct CompareView: View {
 
                 Spacer()
 
+                if let report, report.summary.cacheHits > 0 || report.summary.cacheMisses > 0 {
+                    Text("Cache: \(report.summary.cacheHits) Treffer · \(report.summary.cacheMisses) neu")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                }
+
                 Toggle("Protokoll zeigen", isOn: $showLogConsole)
                     .toggleStyle(.checkbox)
                     .font(.caption)
             }
 
-            // Summary cards
+            if runner.isRunning {
+                TaskProgressBarView(
+                    runner: runner,
+                    fallbackPhase: lastAction == .scan ? "Vergleiche Inhalte …" : "Synchronisiere …"
+                )
+            }
+
             if let report {
-                HStack(spacing: 10) {
-                    SummaryCard(
-                        title: "Geprüft (Quelle)",
-                        value: report.summary.sourceTotal,
-                        color: .primary,
-                        systemImage: "doc.text.magnifyingglass"
-                    )
-                    SummaryCard(
-                        title: "Bereits vorhanden",
-                        value: report.summary.alreadyPresent,
-                        color: .green,
-                        systemImage: "checkmark.seal.fill"
-                    )
-                    SummaryCard(
-                        title: "Neu (\(ByteFormatting.string(from: report.summary.newTotalBytes)))",
-                        value: report.summary.newCount,
-                        color: report.summary.newCount > 0 ? .blue : .secondary,
-                        systemImage: "plus.circle.fill"
-                    )
-                    SummaryCard(
-                        title: "Ausgewählt",
-                        value: selectedItems.count,
-                        color: selectedItems.isEmpty ? .secondary : .accentColor,
-                        systemImage: "checklist"
-                    )
+                // Summary cards
+                if report.mode == "two_way" {
+                    HStack(spacing: 10) {
+                        SummaryCard(
+                            title: "Identisch",
+                            value: report.summary.identicalSamePath,
+                            color: .green,
+                            systemImage: "checkmark.seal.fill"
+                        )
+                        SummaryCard(
+                            title: "Struktur/Umbenannt",
+                            value: report.summary.relocatedCount,
+                            color: report.summary.relocatedCount > 0 ? .purple : .secondary,
+                            systemImage: "arrow.triangle.swap"
+                        )
+                        SummaryCard(
+                            title: "Nur Master (\(ByteFormatting.string(from: report.summary.newTotalBytes)))",
+                            value: report.summary.newCount,
+                            color: report.summary.newCount > 0 ? .blue : .secondary,
+                            systemImage: "arrow.right.circle.fill"
+                        )
+                        SummaryCard(
+                            title: "Nur Backup (\(ByteFormatting.string(from: report.summary.onlyInBackupBytes)))",
+                            value: report.summary.onlyInBackupCount,
+                            color: report.summary.onlyInBackupCount > 0 ? .orange : .secondary,
+                            systemImage: "arrow.left.circle.fill"
+                        )
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        SummaryCard(
+                            title: "Geprüft",
+                            value: report.summary.sourceTotal,
+                            color: .primary,
+                            systemImage: "doc.text.magnifyingglass"
+                        )
+                        SummaryCard(
+                            title: "Bereits vorhanden",
+                            value: report.summary.alreadyPresent,
+                            color: .green,
+                            systemImage: "checkmark.seal.fill"
+                        )
+                        SummaryCard(
+                            title: "Neu (\(ByteFormatting.string(from: report.summary.newTotalBytes)))",
+                            value: report.summary.newCount,
+                            color: report.summary.newCount > 0 ? .blue : .secondary,
+                            systemImage: "plus.circle.fill"
+                        )
+                        SummaryCard(
+                            title: "Ausgewählt",
+                            value: selectedMasterToBackup.count,
+                            color: selectedMasterToBackup.isEmpty ? .secondary : .accentColor,
+                            systemImage: "checklist"
+                        )
+                    }
                 }
 
-                // Interactive list of new files
-                GroupBox {
-                    if report.newFiles.isEmpty {
+                // Differences lists
+                let nothingToDo = report.relocatedFiles.isEmpty && report.newFiles.isEmpty && report.onlyInBackupFiles.isEmpty
+                if nothingToDo {
+                    GroupBox {
                         VStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.title2)
+                                .font(.title)
                                 .foregroundStyle(.green)
-                            Text("Alle Dateien aus der Quelle sind bereits im Ziel vorhanden.")
+                            Text("Alles synchron — beide Verzeichnisse haben denselben Stand und dieselbe Struktur.")
                                 .font(.subheadline)
-                            if report.summary.sourceDuplicates > 0 {
-                                Text("\(report.summary.sourceDuplicates) interne(s) Duplikat(e) in der Quelle übersprungen.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
                         }
-                        .frame(maxWidth: .infinity, minHeight: 120)
-                    } else {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Button("Alle") {
-                                    selectedPaths = Set(report.newFiles.map(\.relPath))
-                                }
-                                .controlSize(.small)
-                                Button("Keine") {
-                                    selectedPaths.removeAll()
-                                }
-                                .controlSize(.small)
-                                Spacer()
-                                if report.summary.sourceDuplicates > 0 {
-                                    Text("\(report.summary.sourceDuplicates) Duplikat(e) in Quelle ausgeblendet")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text("\(selectedItems.count) ausgewählt · \(ByteFormatting.string(from: selectedTotalBytes))")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            List(report.newFiles) { item in
-                                newFileRow(item)
-                            }
-                            .listStyle(.bordered(alternatesRowBackgrounds: true))
-                            .frame(minHeight: 150)
-                        }
+                        .frame(maxWidth: .infinity, minHeight: 130)
                     }
-                } label: {
-                    Label("Neue Dateien (Vorschlag: Variante A – Ordnerstruktur behalten)", systemImage: "list.bullet.rectangle")
-                        .font(.subheadline.weight(.semibold))
-                }
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            if !report.relocatedFiles.isEmpty {
+                                relocationsSection(report.relocatedFiles)
+                            }
+                            if !report.newFiles.isEmpty {
+                                masterToBackupSection(report.newFiles, isTwoWay: report.mode == "two_way")
+                            }
+                            if !report.onlyInBackupFiles.isEmpty {
+                                backupToMasterSection(report.onlyInBackupFiles)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Confirmation / Apply action bar
-                if !report.newFiles.isEmpty {
+                    // Apply bar
                     HStack(spacing: 10) {
                         Button {
-                            startCopy(dryRun: true)
+                            startApply(dryRun: true)
                         } label: {
                             Label("Testlauf (Dry-Run)", systemImage: "eye")
                         }
-                        .disabled(selectedItems.isEmpty || runner.isRunning)
+                        .disabled(totalSelectedOps == 0 || runner.isRunning)
 
                         Button {
                             showConfirmAlert = true
                         } label: {
                             Label(
-                                "Ausgewählte übernehmen (\(selectedItems.count)) …",
-                                systemImage: "square.and.arrow.down"
+                                "Abgleich ausführen (\(totalSelectedOps)) …",
+                                systemImage: "arrow.triangle.2.circlepath"
                             )
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(selectedItems.isEmpty || runner.isRunning)
+                        .disabled(totalSelectedOps == 0 || runner.isRunning)
 
                         Spacer()
 
-                        if !report.alreadyPresentFiles.isEmpty {
-                            DisclosureGroup("Vorhandene (\(report.alreadyPresentFiles.count))", isExpanded: $showAlreadyPresent) {
-                                EmptyView()
-                            }
-                            .frame(width: 170)
-                            .font(.caption)
-                        }
+                        Text("Keine Löschungen · kein Überschreiben")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-                }
-
-                if showAlreadyPresent && !report.alreadyPresentFiles.isEmpty {
-                    List(report.alreadyPresentFiles) { item in
-                        HStack {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                                .font(.caption)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(item.relPath)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                Text("= \(item.matchedDestRelPath)")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text(ByteFormatting.string(from: item.sizeBytes))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .listStyle(.bordered(alternatesRowBackgrounds: true))
-                    .frame(height: 110)
                 }
             } else if !showLogConsole {
                 VStack(spacing: 6) {
                     Image(systemName: "rectangle.on.rectangle.angled")
                         .font(.largeTitle)
                         .foregroundStyle(.tertiary)
-                    Text("Wähle Quelle und Archiv und klicke auf „Vergleichen“.")
+                    Text("Wähle Master (SSD) und Backup (NAS) und klicke auf „2-Wege vergleichen“.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("Vergleicht per Dateigröße + SHA-256 (unabhängig vom Dateinamen). Es wird nichts kopiert, bevor du bestätigst.")
+                    Text("Erkennt Umbenennungen/Verschiebungen per SHA-256 + Hash-Cache. Es wird nichts geändert, bevor du bestätigst.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -292,7 +303,7 @@ struct CompareView: View {
                     runner: runner,
                     emptyMessage: "Noch keine Ausgabe."
                 )
-                .frame(minHeight: report == nil ? 180 : 120, maxHeight: report == nil ? .infinity : 170)
+                .frame(minHeight: report == nil ? 170 : 110, maxHeight: report == nil ? .infinity : 150)
             }
         }
         .padding(18)
@@ -300,79 +311,215 @@ struct CompareView: View {
             guard !isRunning else { return }
             handleProcessFinished()
         }
-        .alert(
-            "Dateien übernehmen?",
-            isPresented: $showConfirmAlert
-        ) {
+        .alert("Abgleich ausführen?", isPresented: $showConfirmAlert) {
             Button("Abbrechen", role: .cancel) {}
-            Button("Jetzt kopieren") {
-                startCopy(dryRun: false)
+            Button("Jetzt ausführen") {
+                startApply(dryRun: false)
             }
         } message: {
-            Text(
-                "\(selectedItems.count) ausgewählte Datei(en) (\(ByteFormatting.string(from: selectedTotalBytes))) " +
-                "in '\(config.compareDestDir)' kopieren?\n\n" +
-                "Bestehende Dateien werden niemals überschrieben (Variante A: Ordnerstruktur bleibt erhalten, Originale bleiben unverändert)."
-            )
+            Text(confirmMessageText)
+        }
+    }
+
+    private var confirmMessageText: String {
+        var lines: [String] = []
+        if !selectedRelocations.isEmpty {
+            lines.append("• \(selectedRelocations.count) Datei(en) auf Backup umbenennen/verschieben (an Master-Struktur angleichen)")
+        }
+        if !selectedMasterToBackup.isEmpty {
+            lines.append("• \(selectedMasterToBackup.count) Datei(en) (\(ByteFormatting.string(from: selectedPushBytes))) Master → Backup kopieren")
+        }
+        if !selectedBackupToMaster.isEmpty {
+            lines.append("• \(selectedBackupToMaster.count) Datei(en) (\(ByteFormatting.string(from: selectedPullBytes))) Backup → Master kopieren")
+        }
+        lines.append("\nEs werden keine Dateien gelöscht oder überschrieben.")
+        return lines.joined(separator: "\n")
+    }
+
+    @ViewBuilder
+    private func relocationsSection(_ items: [CompareRelocatedFile]) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 4) {
+                sectionHeader(
+                    selectedCount: selectedRelocations.count,
+                    onSelectAll: { selectedRelocations = Set(items.map(\.masterRelPath)) },
+                    onSelectNone: { selectedRelocations.removeAll() }
+                )
+                ForEach(items) { item in
+                    let binding = Binding<Bool>(
+                        get: { selectedRelocations.contains(item.masterRelPath) },
+                        set: { checked in
+                            if checked { selectedRelocations.insert(item.masterRelPath) }
+                            else { selectedRelocations.remove(item.masterRelPath) }
+                        }
+                    )
+                    HStack(spacing: 8) {
+                        Toggle("", isOn: binding).labelsHidden().disabled(runner.isRunning)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Backup: \(item.backupRelPath)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                            HStack(spacing: 6) {
+                                Text("→ \(item.targetBackupRelPath)")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .lineLimit(1).truncationMode(.middle)
+                                if item.targetOccupied {
+                                    Text("Swap/Ziel belegt")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 5).padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                }
+                            }
+                        }
+                        Spacer()
+                        Text(ByteFormatting.string(from: item.sizeBytes))
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        revealButton(path: item.backupAbsPath)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } label: {
+            Label("Ordnerstruktur auf Backup angleichen (\(items.count))", systemImage: "arrow.triangle.swap")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.purple)
         }
     }
 
     @ViewBuilder
-    private func newFileRow(_ item: CompareNewFile) -> some View {
-        let isSelected = Binding<Bool>(
-            get: { selectedPaths.contains(item.relPath) },
-            set: { checked in
-                if checked {
-                    selectedPaths.insert(item.relPath)
-                } else {
-                    selectedPaths.remove(item.relPath)
-                }
-            }
-        )
-
-        HStack(spacing: 8) {
-            Toggle("", isOn: isSelected)
-                .labelsHidden()
-                .disabled(runner.isRunning)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(item.relPath)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if item.nameCollision {
-                        Text("Kollision → umbenannt")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+    private func masterToBackupSection(_ items: [CompareNewFile], isTwoWay: Bool) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 4) {
+                sectionHeader(
+                    selectedCount: selectedMasterToBackup.count,
+                    onSelectAll: { selectedMasterToBackup = Set(items.map(\.relPath)) },
+                    onSelectNone: { selectedMasterToBackup.removeAll() }
+                )
+                ForEach(items) { item in
+                    let binding = Binding<Bool>(
+                        get: { selectedMasterToBackup.contains(item.relPath) },
+                        set: { checked in
+                            if checked { selectedMasterToBackup.insert(item.relPath) }
+                            else { selectedMasterToBackup.remove(item.relPath) }
+                        }
+                    )
+                    HStack(spacing: 8) {
+                        Toggle("", isOn: binding).labelsHidden().disabled(runner.isRunning)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(item.relPath)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .lineLimit(1).truncationMode(.middle)
+                                if item.nameCollision {
+                                    Text("Kollision → umbenannt")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 5).padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                }
+                            }
+                            Text("→ \(item.proposedRelPath)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer()
+                        Text(ByteFormatting.string(from: item.sizeBytes))
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        revealButton(path: item.absPath)
                     }
+                    .padding(.vertical, 2)
                 }
-                Text("→ \(item.proposedRelPath)")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
             }
-
-            Spacer()
-
-            Text(ByteFormatting.string(from: item.sizeBytes))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-
-            Button {
-                let url = URL(fileURLWithPath: item.absPath)
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            } label: {
-                Image(systemName: "magnifyingglass.circle")
-            }
-            .buttonStyle(.borderless)
-            .help("Im Finder zeigen")
+        } label: {
+            Label(
+                isTwoWay ? "Master → Backup kopieren (\(items.count))" : "Neue Dateien kopieren (\(items.count))",
+                systemImage: "arrow.right.circle.fill"
+            )
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.blue)
         }
-        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func backupToMasterSection(_ items: [CompareOnlyInBackupFile]) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 4) {
+                sectionHeader(
+                    selectedCount: selectedBackupToMaster.count,
+                    onSelectAll: { selectedBackupToMaster = Set(items.map(\.relPath)) },
+                    onSelectNone: { selectedBackupToMaster.removeAll() }
+                )
+                ForEach(items) { item in
+                    let binding = Binding<Bool>(
+                        get: { selectedBackupToMaster.contains(item.relPath) },
+                        set: { checked in
+                            if checked { selectedBackupToMaster.insert(item.relPath) }
+                            else { selectedBackupToMaster.remove(item.relPath) }
+                        }
+                    )
+                    HStack(spacing: 8) {
+                        Toggle("", isOn: binding).labelsHidden().disabled(runner.isRunning)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(item.relPath)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .lineLimit(1).truncationMode(.middle)
+                                if item.nameCollision {
+                                    Text("Kollision → umbenannt")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 5).padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                }
+                            }
+                            Text("→ Master: \(item.proposedRelPath)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer()
+                        Text(ByteFormatting.string(from: item.sizeBytes))
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        revealButton(path: item.absPath)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } label: {
+            Label("Nur auf Backup → optional nach Master kopieren (\(items.count))", systemImage: "arrow.left.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.orange)
+        }
+    }
+
+    @ViewBuilder
+    private func sectionHeader(
+        selectedCount: Int,
+        onSelectAll: @escaping () -> Void,
+        onSelectNone: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Button("Alle", action: onSelectAll).controlSize(.mini)
+            Button("Keine", action: onSelectNone).controlSize(.mini)
+            Spacer()
+            Text("\(selectedCount) ausgewählt")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func revealButton(path: String) -> some View {
+        Button {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        } label: {
+            Image(systemName: "magnifyingglass.circle")
+        }
+        .buttonStyle(.borderless)
+        .help("Im Finder zeigen")
     }
 
     private func isExistingDirectory(_ rawPath: String) -> Bool {
@@ -383,77 +530,106 @@ struct CompareView: View {
         return FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) && isDir.boolValue
     }
 
+    private func writeTempList(_ lines: Set<String>, prefix: String) -> URL? {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString).txt")
+        let content = lines.sorted().joined(separator: "\n") + "\n"
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            tempSelectionURLs.append(url)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
     private func startScan() {
         let src = (config.compareSourceDir as NSString).expandingTildeInPath
         let dest = (config.compareDestDir as NSString).expandingTildeInPath
-
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("fotobackup-compare-\(UUID().uuidString).json")
         lastReportURL = tempURL
         lastAction = .scan
         report = nil
-        selectedPaths.removeAll()
-        showAlreadyPresent = false
-
-        runner.run(
-            executable: config.resolvedPythonPath,
-            arguments: [
-                config.compareScriptPath,
-                src,
-                dest,
-                "--json-out",
-                tempURL.path
-            ],
-            workingDirectory: config.normalizedScriptsDir,
-            isDryRun: true
-        )
-    }
-
-    private func startCopy(dryRun: Bool) {
-        let src = (config.compareSourceDir as NSString).expandingTildeInPath
-        let dest = (config.compareDestDir as NSString).expandingTildeInPath
-
-        let selectionURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("fotobackup-selection-\(UUID().uuidString).txt")
-        let content = selectedItems.map(\.relPath).joined(separator: "\n") + "\n"
-        do {
-            try content.write(to: selectionURL, atomically: true, encoding: .utf8)
-        } catch {
-            showLogConsole = true
-            return
-        }
-
-        lastSelectionURL = selectionURL
-        lastAction = dryRun ? .dryRunCopy : .applyCopy
-        showLogConsole = true
+        selectedRelocations.removeAll()
+        selectedMasterToBackup.removeAll()
+        selectedBackupToMaster.removeAll()
 
         var args: [String] = [
             config.compareScriptPath,
             src,
             dest,
-            "--files-from",
-            selectionURL.path
+            "--progress",
+            "--json-out",
+            tempURL.path
         ]
-        if dryRun {
-            args.append("--dry-run")
-        } else {
-            args.append(contentsOf: ["--apply", "--yes"])
+        if config.compareTwoWay {
+            args.append("--two-way")
+        }
+        if !config.compareUseCache {
+            args.append("--no-cache")
         }
 
         runner.run(
             executable: config.resolvedPythonPath,
             arguments: args,
             workingDirectory: config.normalizedScriptsDir,
-            isDryRun: dryRun
+            isDryRun: true,
+            playSound: config.playCompletionSound,
+            soundName: config.completionSoundName
+        )
+    }
+
+    private func startApply(dryRun: Bool) {
+        let src = (config.compareSourceDir as NSString).expandingTildeInPath
+        let dest = (config.compareDestDir as NSString).expandingTildeInPath
+        tempSelectionURLs.removeAll()
+
+        var args: [String] = [config.compareScriptPath, src, dest, "--progress"]
+        if config.compareTwoWay {
+            args.append("--two-way")
+        }
+        if !config.compareUseCache {
+            args.append("--no-cache")
+        }
+
+        if let url = writeTempList(selectedMasterToBackup, prefix: "fotobackup-push") {
+            args.append(contentsOf: ["--files-from", url.path])
+        }
+        if config.compareTwoWay {
+            if let url = writeTempList(selectedRelocations, prefix: "fotobackup-reloc") {
+                args.append(contentsOf: ["--relocate-from", url.path])
+            }
+            if let url = writeTempList(selectedBackupToMaster, prefix: "fotobackup-pull") {
+                args.append(contentsOf: ["--pull-from", url.path])
+            }
+        }
+
+        if dryRun {
+            args.append("--dry-run")
+        } else {
+            args.append(contentsOf: ["--apply", "--yes"])
+        }
+
+        lastAction = dryRun ? .dryRunApply : .apply
+        showLogConsole = true
+
+        runner.run(
+            executable: config.resolvedPythonPath,
+            arguments: args,
+            workingDirectory: config.normalizedScriptsDir,
+            isDryRun: dryRun,
+            playSound: config.playCompletionSound,
+            soundName: config.completionSoundName
         )
     }
 
     private func handleProcessFinished() {
         defer {
-            if let selectionURL = lastSelectionURL {
-                try? FileManager.default.removeItem(at: selectionURL)
-                lastSelectionURL = nil
+            for url in tempSelectionURLs {
+                try? FileManager.default.removeItem(at: url)
             }
+            tempSelectionURLs.removeAll()
         }
 
         guard let action = lastAction else { return }
@@ -474,37 +650,49 @@ struct CompareView: View {
                 return
             }
             report = decoded
-            selectedPaths = Set(decoded.newFiles.map(\.relPath))
+            // Master principle defaults: align structure & push Master -> Backup selected;
+            // Backup -> Master left unchecked by default so user chooses deliberately.
+            selectedRelocations = Set(decoded.relocatedFiles.map(\.masterRelPath))
+            selectedMasterToBackup = Set(decoded.newFiles.map(\.relPath))
+            selectedBackupToMaster = []
 
-        case .dryRunCopy:
+        case .dryRunApply:
             showLogConsole = true
 
-        case .applyCopy:
+        case .apply:
             showLogConsole = true
-            if runner.lastExitCode == 0 {
-                // Clear copied entries from the UI so user can immediately see remaining uncopied files
-                let copiedSet = selectedPaths
-                if let current = report {
-                    let remaining = current.newFiles.filter { !copiedSet.contains($0.relPath) }
-                    let remainingBytes = remaining.reduce(0) { $0 + $1.sizeBytes }
-                    let newSummary = CompareSummary(
-                        sourceTotal: current.summary.sourceTotal,
-                        alreadyPresent: current.summary.alreadyPresent + copiedSet.count,
-                        newCount: remaining.count,
+            if runner.lastExitCode == 0, let current = report {
+                let remainingReloc = current.relocatedFiles.filter { !selectedRelocations.contains($0.masterRelPath) }
+                let remainingNew = current.newFiles.filter { !selectedMasterToBackup.contains($0.relPath) }
+                let remainingPull = current.onlyInBackupFiles.filter { !selectedBackupToMaster.contains($0.relPath) }
+                let completedCount = selectedRelocations.count + selectedMasterToBackup.count + selectedBackupToMaster.count
+                report = CompareReport(
+                    version: current.version,
+                    mode: current.mode,
+                    srcDir: current.srcDir,
+                    destDir: current.destDir,
+                    summary: CompareSummary(
+                        sourceTotal: current.summary.sourceTotal + selectedBackupToMaster.count,
+                        alreadyPresent: current.summary.alreadyPresent + completedCount,
+                        newCount: remainingNew.count,
                         sourceDuplicates: current.summary.sourceDuplicates,
-                        newTotalBytes: remainingBytes
-                    )
-                    report = CompareReport(
-                        version: current.version,
-                        srcDir: current.srcDir,
-                        destDir: current.destDir,
-                        summary: newSummary,
-                        newFiles: remaining,
-                        alreadyPresentFiles: current.alreadyPresentFiles,
-                        sourceDuplicateFiles: current.sourceDuplicateFiles
-                    )
-                }
-                selectedPaths.removeAll()
+                        newTotalBytes: remainingNew.reduce(0) { $0 + $1.sizeBytes },
+                        identicalSamePath: current.summary.identicalSamePath + completedCount,
+                        relocatedCount: remainingReloc.count,
+                        onlyInBackupCount: remainingPull.count,
+                        onlyInBackupBytes: remainingPull.reduce(0) { $0 + $1.sizeBytes },
+                        cacheHits: current.summary.cacheHits,
+                        cacheMisses: current.summary.cacheMisses
+                    ),
+                    newFiles: remainingNew,
+                    alreadyPresentFiles: current.alreadyPresentFiles,
+                    sourceDuplicateFiles: current.sourceDuplicateFiles,
+                    relocatedFiles: remainingReloc,
+                    onlyInBackupFiles: remainingPull
+                )
+                selectedRelocations.removeAll()
+                selectedMasterToBackup.removeAll()
+                selectedBackupToMaster.removeAll()
             }
         }
     }

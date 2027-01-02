@@ -117,11 +117,6 @@ struct DuplicatesView: View {
                 .disabled(!canScan)
 
                 if runner.isRunning {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(lastAction == .scan ? "Durchsuche & hashe Dateien …" : "Entferne Duplikate …")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     Button(role: .destructive) {
                         runner.cancel()
                     } label: {
@@ -134,6 +129,13 @@ struct DuplicatesView: View {
                 Toggle("Protokoll zeigen", isOn: $showLogConsole)
                     .toggleStyle(.checkbox)
                     .font(.caption)
+            }
+
+            if runner.isRunning {
+                TaskProgressBarView(
+                    runner: runner,
+                    fallbackPhase: lastAction == .scan ? "Suche Duplikate …" : "Entferne Duplikate …"
+                )
             }
 
             if let report {
@@ -437,11 +439,14 @@ struct DuplicatesView: View {
             arguments: [
                 config.duplicatesScriptPath,
                 root,
+                "--progress",
                 "--json-out",
                 tempURL.path
             ],
             workingDirectory: config.normalizedScriptsDir,
-            isDryRun: true
+            isDryRun: true,
+            playSound: config.playCompletionSound,
+            soundName: config.completionSoundName
         )
     }
 
@@ -468,6 +473,7 @@ struct DuplicatesView: View {
         var args: [String] = [
             config.duplicatesScriptPath,
             root,
+            "--progress",
             "--action",
             removalAction.rawValue,
             "--files-from",
@@ -483,7 +489,9 @@ struct DuplicatesView: View {
             executable: config.resolvedPythonPath,
             arguments: args,
             workingDirectory: config.normalizedScriptsDir,
-            isDryRun: dryRun
+            isDryRun: dryRun,
+            playSound: config.playCompletionSound,
+            soundName: config.completionSoundName
         )
     }
 

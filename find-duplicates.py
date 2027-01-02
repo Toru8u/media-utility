@@ -39,6 +39,28 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 try:
+    from hash_cache import DEFAULT_CACHE_PATH, HashCache
+except ImportError:
+    DEFAULT_CACHE_PATH = None
+    HashCache = None
+
+try:
+    from progress_reporter import (
+        ProgressReporter,
+        StopRequested,
+        StopToken,
+        install_signal_handlers,
+    )
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from progress_reporter import (
+        ProgressReporter,
+        StopRequested,
+        StopToken,
+        install_signal_handlers,
+    )
+
+try:
     from tqdm import tqdm
 except ImportError:
     tqdm = None
@@ -68,7 +90,7 @@ def _load_version() -> str:
             return value
     except OSError:
         pass
-    return "1.3.0"
+    return "1.4.0"
 
 
 __version__ = _load_version()
@@ -133,18 +155,27 @@ def compute_full_sha256(file_path: Path) -> str:
     return digest.hexdigest()
 
 
-def collect_files(root_dir: Path, all_files: bool = False) -> List[Tuple[str, Path, int]]:
+def collect_files(
+    root_dir: Path,
+    all_files: bool = False,
+    progress: Optional[ProgressReporter] = None,
+    stop_token: Optional[StopToken] = None,
+) -> List[Tuple[str, Path, int]]:
     """
     Recursively collect non-hidden files under root_dir, skipping _Duplikate_Archiv.
     Returns sorted list of (relative_posix_path, absolute_path, size_bytes).
     """
     results: List[Tuple[str, Path, int]] = []
     for current_root, dirnames, filenames in os.walk(root_dir):
+        if stop_token is not None:
+            stop_token.check()
         dirnames[:] = sorted(
             d for d in dirnames if not d.startswith(".") and d != QUARANTINE_DIR_NAME
         )
         current_path = Path(current_root)
         for name in sorted(filenames):
+            if stop_token is not None:
+                stop_token.check()
             if name.startswith("."):
                 continue
             full_path = current_path / name
@@ -161,6 +192,10 @@ def collect_files(root_dir: Path, all_files: bool = False) -> List[Tuple[str, Pa
                 continue
             rel_path = full_path.relative_to(root_dir).as_posix()
             results.append((rel_path, full_path, size_bytes))
+            if progress is not None:
+                progress.emit(phase="Scanne Verzeichnis", current=len(results), total=0, detail=rel_path)
+    if progress is not None:
+        progress.emit(phase="Scanne Verzeichnis", current=len(results), total=0, detail="", force=True)
     results.sort(key=lambda item: item[0].lower())
     return results
 
@@ -288,14 +323,51 @@ def build_recommendation_reason(
 class DuplicateScanner:
     """Finds byte-identical duplicate files in a directory tree."""
 
-    def __init__(self, root_dir: str, all_files: bool = False):
+    def __init__(
+        self,
+        root_dir: str,
+        all_files: bool = False,
+        cache: Optional["HashCache"] = None,
+        progress: Optional[ProgressReporter] = None,
+        stop_token: Optional[StopToken] = None,
+    ):
         self.root_dir = Path(root_dir).resolve()
         self.all_files = all_files
+        self.cache = cache
+        self.progress = progress
+        self.stop_token = stop_token
+
+    def _partial_hash(self, abs_path: Path, size_bytes: int) -> str:
+        mtime_ns = abs_path.stat().st_mtime_ns
+        if self.cache is not None:
+            cached = self.cache.get_partial(abs_path, size_bytes, mtime_ns)
+            if cached is not None:
+                return cached
+        digest = compute_partial_sha256(abs_path, size_bytes)
+        if self.cache is not None:
+            self.cache.set_partial(abs_path, size_bytes, mtime_ns, digest)
+        return digest
+
+    def _full_hash(self, abs_path: Path, size_bytes: int) -> str:
+        mtime_ns = abs_path.stat().st_mtime_ns
+        if self.cache is not None:
+            cached = self.cache.get_full(abs_path, size_bytes, mtime_ns)
+            if cached is not None:
+                return cached
+        digest = compute_full_sha256(abs_path)
+        if self.cache is not None:
+            self.cache.set_full(abs_path, size_bytes, mtime_ns, digest)
+        return digest
 
     def scan(self, show_progress: bool = False) -> DuplicateReport:
         """Scan root_dir and return a structured DuplicateReport."""
         logger.info("Scanning directory recursively: %s", self.root_dir)
-        entries = collect_files(self.root_dir, all_files=self.all_files)
+        entries = collect_files(
+            self.root_dir,
+            all_files=self.all_files,
+            progress=self.progress,
+            stop_token=self.stop_token,
+        )
         logger.info("Found %d file(s) to analyze", len(entries))
 
         # Stage 1: Group by file size
@@ -313,13 +385,24 @@ class DuplicateScanner:
             if (show_progress and tqdm is not None)
             else size_buckets
         )
-        for bucket in bucket_iter:
+        total_buckets = len(size_buckets)
+        for idx, bucket in enumerate(bucket_iter, start=1):
+            if self.stop_token is not None:
+                self.stop_token.check()
+            if self.progress is not None:
+                self.progress.emit(
+                    phase="Hashe Duplikat-Kandidaten",
+                    current=idx,
+                    total=total_buckets,
+                    detail=bucket[0][0],
+                    cache_hits=self.cache.hits if self.cache is not None else None,
+                )
             size_bytes = bucket[0][2]
             if size_bytes > PARTIAL_HASH_THRESHOLD:
                 partial_map: Dict[str, List[Tuple[str, Path, int]]] = defaultdict(list)
                 for rel_path, abs_path, sz in bucket:
                     try:
-                        p_hash = compute_partial_sha256(abs_path, sz)
+                        p_hash = self._partial_hash(abs_path, sz)
                     except OSError as exc:
                         logger.warning("Could not hash %s: %s", abs_path, exc)
                         continue
@@ -332,7 +415,7 @@ class DuplicateScanner:
                 full_map: Dict[str, List[Tuple[str, Path, int]]] = defaultdict(list)
                 for rel_path, abs_path, sz in candidates:
                     try:
-                        f_hash = compute_full_sha256(abs_path)
+                        f_hash = self._full_hash(abs_path, sz)
                     except OSError as exc:
                         logger.warning("Could not hash %s: %s", abs_path, exc)
                         continue
@@ -349,7 +432,17 @@ class DuplicateScanner:
         removable_total = 0
         reclaimable_total = 0
 
+        total_groups = len(exact_groups)
         for idx, (sha256_hex, size_bytes, group_items) in enumerate(exact_groups, start=1):
+            if self.stop_token is not None:
+                self.stop_token.check()
+            if self.progress is not None:
+                self.progress.emit(
+                    phase="Prüfe Aufnahmedaten (EXIF)",
+                    current=idx,
+                    total=total_groups,
+                    detail=group_items[0][0],
+                )
             # Extract metadata ONCE per group (all files are byte-identical)
             expected_date = extract_expected_date(group_items[0][1], sorter)
 
@@ -629,6 +722,21 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Optional path to append log output",
     )
     parser.add_argument(
+        "--cache-file",
+        default=None,
+        help="Path to SQLite hash cache file (default: ~/.cache/foto-backup/hash_cache.sqlite)",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable persistent SQLite hash cache",
+    )
+    parser.add_argument(
+        "--progress",
+        action="store_true",
+        help="Emit throttled @@PROGRESS JSON lines for GUI progress bars",
+    )
+    parser.add_argument(
         "-V",
         "--version",
         action="version",
@@ -653,8 +761,32 @@ def main(argv: Optional[List[str]] = None) -> None:
     if not args.json:
         logger.info("Duplicate Finder v%s - Starting", __version__)
 
-    scanner = DuplicateScanner(str(root_path), all_files=args.all_files)
-    report = scanner.scan(show_progress=not args.json and sys.stdout.isatty())
+    cache = None
+    if HashCache is not None and not args.no_cache:
+        cache_path = Path(args.cache_file) if args.cache_file else DEFAULT_CACHE_PATH
+        cache = HashCache(cache_path=cache_path, enabled=True)
+
+    stop_token = StopToken()
+    install_signal_handlers(stop_token)
+    progress = ProgressReporter(enabled=args.progress and not args.json)
+
+    try:
+        scanner = DuplicateScanner(
+            str(root_path),
+            all_files=args.all_files,
+            cache=cache,
+            progress=progress,
+            stop_token=stop_token,
+        )
+        report = scanner.scan(show_progress=not args.json and not args.progress and sys.stdout.isatty())
+        if cache is not None and not args.json:
+            logger.info("Hash-Cache: %d Treffer, %d neu berechnet", cache.hits, cache.misses)
+    except StopRequested:
+        logger.warning("Sauber abgebrochen — Hash-Cache wird gesichert.")
+        sys.exit(130)
+    finally:
+        if cache is not None:
+            cache.close()
 
     if args.json_out:
         json_out_path = Path(args.json_out)

@@ -1,0 +1,73 @@
+name: CI & macOS Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read VERSION
+        id: version
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Detected version: ${VERSION}"
+
+      - name: Install Homebrew dependencies (exiftool, ffmpeg, libheif)
+        run: brew install exiftool ffmpeg libheif
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip pillow tqdm pytest
+
+      - name: Run Python test suite
+        run: pytest -v tests/
+
+      - name: Run Swift unit tests
+        run: swift test --package-path macos-app
+
+      - name: Build and verify FotoBackup.app
+        run: |
+          ./macos-app/build-app.sh
+          plutil -lint FotoBackup.app/Contents/Info.plist
+          codesign --verify --deep --strict FotoBackup.app
+          APP_VER="$(defaults read "${PWD}/FotoBackup.app/Contents/Info" CFBundleShortVersionString)"
+          echo "Bundled CFBundleShortVersionString=${APP_VER}"
+          test "${APP_VER}" = "${{ steps.version.outputs.value }}"
+
+      - name: Package FotoBackup.app archive
+        run: |
+          ZIP_NAME="FotoBackup-v${{ steps.version.outputs.value }}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent FotoBackup.app "${ZIP_NAME}"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload FotoBackup.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FotoBackup-v${{ steps.version.outputs.value }}-macos-arm64
+          path: ${{ env.ZIP_NAME }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_NAME }}
+          generate_release_notes: true

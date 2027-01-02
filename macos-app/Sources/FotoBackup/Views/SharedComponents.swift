@@ -144,6 +144,86 @@ struct SummaryCard: View {
     }
 }
 
+struct TaskProgressBarView: View {
+    @ObservedObject var runner: ProcessRunner
+    var fallbackPhase: String = "Vorgang läuft …"
+
+    var body: some View {
+        let prog = runner.progress
+        let phaseTitle = prog?.phase ?? fallbackPhase
+        let fraction = prog?.fraction
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(phaseTitle)
+                    .font(.subheadline.weight(.semibold))
+
+                Spacer()
+
+                if let prog {
+                    if prog.total > 0 {
+                        if let fraction {
+                            Text("\(Int((fraction * 100).rounded())) %")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text("\(prog.current) / \(prog.total)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else if prog.current > 0 {
+                        Text("\(prog.current) Dateien gefunden")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let done = prog.bytesDone, let total = prog.bytesTotal, total > 0 {
+                        Text("· \(ByteFormatting.string(from: done)) / \(ByteFormatting.string(from: total))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let hits = prog.cacheHits, hits > 0 {
+                        Text("· Cache: \(hits)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let eta = runner.etaText {
+                        Text("· Restzeit: \(eta)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if let fraction {
+                ProgressView(value: fraction, total: 1.0)
+                    .progressViewStyle(.linear)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+            }
+
+            if let detail = prog?.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
 struct LogConsoleView: View {
     @ObservedObject var runner: ProcessRunner
     var emptyMessage: String = "Noch keine Ausgabe. Starte zuerst einen Testlauf (Dry-Run)."
@@ -228,10 +308,12 @@ struct LogConsoleView: View {
     @ViewBuilder
     private func exitBadge(_ code: Int32) -> some View {
         let isOK = code == 0
-        let label = isOK
-            ? (runner.lastWasDryRun ? "Testlauf OK" : "Erfolgreich")
-            : "Exit \(code)"
-        let color: Color = isOK ? (runner.lastWasDryRun ? .blue : .green) : .red
+        let label = runner.wasCancelled
+            ? "Abgebrochen"
+            : (isOK ? (runner.lastWasDryRun ? "Testlauf OK" : "Erfolgreich") : "Exit \(code)")
+        let color: Color = runner.wasCancelled
+            ? .orange
+            : (isOK ? (runner.lastWasDryRun ? .blue : .green) : .red)
 
         Text(label)
             .font(.caption.weight(.medium))

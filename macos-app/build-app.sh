@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="FotoBackup"
-APP_VERSION="1.3.0"
+APP_VERSION="1.4.0"
 if [[ -f "${REPO_ROOT}/VERSION" ]]; then
     APP_VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 fi

@@ -24,8 +24,14 @@ final class AppConfig: ObservableObject {
         static let hddEnabled = "fotoBackup.hddEnabled"
         static let compareSourceDir = "fotoBackup.compareSourceDir"
         static let compareDestDir = "fotoBackup.compareDestDir"
+        static let compareTwoWay = "fotoBackup.compareTwoWay"
+        static let compareUseCache = "fotoBackup.compareUseCache"
         static let duplicatesRootDir = "fotoBackup.duplicatesRootDir"
+        static let playCompletionSound = "fotoBackup.playCompletionSound"
+        static let completionSoundName = "fotoBackup.completionSoundName"
     }
+
+    static let availableSounds = ["Glass", "Hero", "Ping", "Purr", "Submarine"]
 
     static let defaultNasDestDir = "/Volumes/photo"
     static let defaultHddDestDir = "/Volumes/BackupHDD/Fotos"
@@ -46,7 +52,7 @@ final class AppConfig: ObservableObject {
                 }
             }
         }
-        return "1.3.0"
+        return "1.4.0"
     }
 
     static func detectDefaultScriptsDir() -> String {
@@ -109,8 +115,20 @@ final class AppConfig: ObservableObject {
     @Published var compareDestDir: String {
         didSet { defaults.set(compareDestDir, forKey: Keys.compareDestDir) }
     }
+    @Published var compareTwoWay: Bool {
+        didSet { defaults.set(compareTwoWay, forKey: Keys.compareTwoWay) }
+    }
+    @Published var compareUseCache: Bool {
+        didSet { defaults.set(compareUseCache, forKey: Keys.compareUseCache) }
+    }
     @Published var duplicatesRootDir: String {
         didSet { defaults.set(duplicatesRootDir, forKey: Keys.duplicatesRootDir) }
+    }
+    @Published var playCompletionSound: Bool {
+        didSet { defaults.set(playCompletionSound, forKey: Keys.playCompletionSound) }
+    }
+    @Published var completionSoundName: String {
+        didSet { defaults.set(completionSoundName, forKey: Keys.completionSoundName) }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -131,7 +149,11 @@ final class AppConfig: ObservableObject {
         self.hddEnabled = defaults.object(forKey: Keys.hddEnabled) as? Bool ?? true
         self.compareSourceDir = defaults.string(forKey: Keys.compareSourceDir) ?? defaultSortDest
         self.compareDestDir = defaults.string(forKey: Keys.compareDestDir) ?? Self.defaultNasDestDir
+        self.compareTwoWay = defaults.object(forKey: Keys.compareTwoWay) as? Bool ?? true
+        self.compareUseCache = defaults.object(forKey: Keys.compareUseCache) as? Bool ?? true
         self.duplicatesRootDir = defaults.string(forKey: Keys.duplicatesRootDir) ?? defaultSortDest
+        self.playCompletionSound = defaults.object(forKey: Keys.playCompletionSound) as? Bool ?? true
+        self.completionSoundName = defaults.string(forKey: Keys.completionSoundName) ?? "Glass"
     }
 
     var normalizedScriptsDir: String {

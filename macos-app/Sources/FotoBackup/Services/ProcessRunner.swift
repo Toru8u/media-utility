@@ -24,11 +24,47 @@ struct SortSummary: Equatable {
     var failed: Int = 0
 }
 
+struct TaskProgress: Equatable, Codable {
+    let phase: String
+    let current: Int
+    let total: Int
+    let detail: String
+    let bytesDone: Int64?
+    let bytesTotal: Int64?
+    let cacheHits: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case phase
+        case current
+        case total
+        case detail
+        case bytesDone = "bytes_done"
+        case bytesTotal = "bytes_total"
+        case cacheHits = "cache_hits"
+    }
+
+    var fraction: Double? {
+        if let bytesDone, let bytesTotal, bytesTotal > 0 {
+            return min(max(Double(bytesDone) / Double(bytesTotal), 0.0), 1.0)
+        }
+        guard total > 0 else { return nil }
+        return min(max(Double(current) / Double(total), 0.0), 1.0)
+    }
+}
+
 enum LogParser {
+    static let progressPrefix = "@@PROGRESS "
+
+    static func parseProgressLine(_ line: String) -> TaskProgress? {
+        guard line.hasPrefix(progressPrefix) else { return nil }
+        let jsonString = String(line.dropFirst(progressPrefix.count))
+        guard let data = jsonString.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(TaskProgress.self, from: data)
+    }
+
     static func shouldIgnoreLine(_ line: String) -> Bool {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }
-        // Filter tqdm progress bar fragments (e.g. "Processing images:  50%|████| 5/10")
         if trimmed.contains("%|") && (trimmed.contains("file/s") || trimmed.contains("it/s")) {
             return true
         }
@@ -46,7 +82,7 @@ enum LogParser {
         if upper.contains("[DRY RUN]") || upper.contains("DRY-RUN OK") {
             return .dryRun
         }
-        if line.contains("Copied:") || line.contains("Moved:") || upper.contains(" - OK:") || line.hasPrefix("OK:") || line.contains("Duplicate skipped") {
+        if line.contains("Copied:") || line.contains("Moved:") || line.contains("Aligned on Backup:") || upper.contains(" - OK:") || line.hasPrefix("OK:") || line.contains("Duplicate skipped") {
             return .success
         }
         return .info
@@ -76,7 +112,6 @@ enum LogParser {
 
     static func splitLines(from buffer: inout String, isEOF: Bool) -> [String] {
         var result: [String] = []
-        // Normalize \r\n and standalone \r (tqdm uses \r)
         let normalized = buffer
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -96,6 +131,21 @@ enum LogParser {
         }
         return result
     }
+
+    static func formatDuration(seconds: TimeInterval) -> String {
+        let secs = max(1, Int(seconds.rounded()))
+        if secs < 60 {
+            return "~\(secs) Sek."
+        }
+        let mins = secs / 60
+        let rem = secs % 60
+        if mins < 60 {
+            return rem > 0 ? "~\(mins) Min. \(rem) Sek." : "~\(mins) Min."
+        }
+        let hours = mins / 60
+        let remMins = mins % 60
+        return "~\(hours) Std. \(remMins) Min."
+    }
 }
 
 @MainActor
@@ -105,18 +155,25 @@ final class ProcessRunner: ObservableObject {
     @Published var lastExitCode: Int32?
     @Published var sortSummary: SortSummary?
     @Published var lastWasDryRun = false
+    @Published var wasCancelled = false
+    @Published var progress: TaskProgress?
+    @Published var etaText: String?
 
     private var process: Process?
     private var outputPipe: Pipe?
     private var lineBuffer = ""
     private var pendingSummary = SortSummary()
     private var sawSummaryLine = false
+    private var lastPhase: String?
+    private var phaseStartDate: Date?
 
     func run(
         executable: String,
         arguments: [String],
         workingDirectory: String,
-        isDryRun: Bool
+        isDryRun: Bool,
+        playSound: Bool = false,
+        soundName: String = "Glass"
     ) {
         guard !isRunning else { return }
 
@@ -126,6 +183,11 @@ final class ProcessRunner: ObservableObject {
         pendingSummary = SortSummary()
         sawSummaryLine = false
         lastWasDryRun = isDryRun
+        wasCancelled = false
+        progress = nil
+        etaText = nil
+        lastPhase = nil
+        phaseStartDate = nil
         lineBuffer = ""
 
         let proc = Process()
@@ -133,7 +195,6 @@ final class ProcessRunner: ObservableObject {
         proc.arguments = arguments
         proc.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
 
-        // Ensure Homebrew tools (exiftool, ffprobe) are visible when launched from Finder
         var env = ProcessInfo.processInfo.environment
         let currentPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(currentPath)"
@@ -175,9 +236,21 @@ final class ProcessRunner: ObservableObject {
                     self.sortSummary = self.pendingSummary
                 }
                 self.isRunning = false
+                self.progress = nil
+                self.etaText = nil
                 self.lastExitCode = exitStatus
                 self.process = nil
                 self.outputPipe = nil
+
+                if !self.wasCancelled {
+                    if playSound {
+                        let chosen = exitStatus == 0 ? soundName : "Basso"
+                        NSSound(named: NSSound.Name(chosen))?.play()
+                    }
+                    if !NSApp.isActive {
+                        NSApp.requestUserAttention(.informationalRequest)
+                    }
+                }
             }
         }
 
@@ -201,14 +274,18 @@ final class ProcessRunner: ObservableObject {
 
     func cancel() {
         guard let proc = process, proc.isRunning else { return }
+        wasCancelled = true
         proc.terminate()
-        appendLog(text: "Abbruch angefordert …", level: .warning)
+        appendLog(text: "Sauberer Abbruch angefordert (Cache wird gesichert) …", level: .warning)
     }
 
     func clearLogs() {
         logs.removeAll()
         lastExitCode = nil
         sortSummary = nil
+        wasCancelled = false
+        progress = nil
+        etaText = nil
     }
 
     func copyLogsToPasteboard() {
@@ -223,10 +300,39 @@ final class ProcessRunner: ObservableObject {
         }
         let lines = LogParser.splitLines(from: &lineBuffer, isEOF: isEOF)
         for line in lines {
+            if let prog = LogParser.parseProgressLine(line) {
+                updateProgress(prog)
+                continue
+            }
             if LogParser.parseSortSummaryLine(line, into: &pendingSummary) {
                 sawSummaryLine = true
             }
             appendLog(text: line, level: LogParser.classify(line))
+        }
+    }
+
+    private func updateProgress(_ newProgress: TaskProgress) {
+        let now = Date()
+        if newProgress.phase != lastPhase {
+            lastPhase = newProgress.phase
+            phaseStartDate = now
+            etaText = nil
+        }
+
+        progress = newProgress
+
+        if let start = phaseStartDate,
+           let fraction = newProgress.fraction,
+           fraction > 0.01,
+           fraction < 0.995,
+           newProgress.current >= 3 {
+            let elapsed = now.timeIntervalSince(start)
+            if elapsed >= 1.5 {
+                let remaining = elapsed * (1.0 - fraction) / fraction
+                etaText = LogParser.formatDuration(seconds: remaining)
+            }
+        } else {
+            etaText = nil
         }
     }
 

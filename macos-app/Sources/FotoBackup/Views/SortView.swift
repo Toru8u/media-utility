@@ -132,6 +132,10 @@ struct SortView: View {
                 Spacer()
             }
 
+            if runner.isRunning {
+                TaskProgressBarView(runner: runner, fallbackPhase: "Sortiere Medien …")
+            }
+
             // Summary cards after run
             if let summary = runner.sortSummary {
                 HStack(spacing: 10) {
@@ -180,6 +184,7 @@ struct SortView: View {
             config.sortScriptPath,
             src,
             dest,
+            "--progress",
             "--log-file",
             config.sortLogPath
         ]
@@ -197,7 +202,9 @@ struct SortView: View {
             executable: config.resolvedPythonPath,
             arguments: args,
             workingDirectory: config.normalizedScriptsDir,
-            isDryRun: dryRun
+            isDryRun: dryRun,
+            playSound: config.playCompletionSound,
+            soundName: config.completionSoundName
         )
     }
 }

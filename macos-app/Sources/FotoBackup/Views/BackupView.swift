@@ -128,6 +128,10 @@ struct BackupView: View {
                 }
             }
 
+            if runner.isRunning {
+                TaskProgressBarView(runner: runner, fallbackPhase: "Synchronisiere Backup (rsync) …")
+            }
+
             LogConsoleView(
                 runner: runner,
                 emptyMessage: "Bereit. rsync nutzt --ignore-existing --checksum und überspringt .DS_Store."
@@ -205,7 +209,9 @@ struct BackupView: View {
             executable: "/usr/bin/env",
             arguments: ["bash"] + args,
             workingDirectory: config.normalizedScriptsDir,
-            isDryRun: dryRun
+            isDryRun: dryRun,
+            playSound: config.playCompletionSound,
+            soundName: config.completionSoundName
         )
     }
 }
